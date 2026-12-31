@@ -1,0 +1,8 @@
+{
+  "url": "https://giangnt149.github.io/trimble-connect-4d/index.html",
+  "title": "BIM 4D & Thép",
+  "icon": "https://giangnt149.github.io/trimble-connect-4d/icon.svg",
+  "description": "Pick khối bê tông để xem bảng tiến độ 4D và chi tiết thanh thép + vị trí (Tekla & Civil 3D).",
+  "extensionType": ["3dviewer"],
+  "enabled": true
+}

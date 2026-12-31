@@ -1,0 +1,7 @@
+Ma_Khoi,Ma_CV,Ten_Cong_Viec,KeHoach_BD,KeHoach_KT,ThucTe_BD,ThucTe_KT,TienDo,TrangThai,GhiChu
+T1-DOT1,CV-01,Gia công & lắp đặt cốt thép bệ trụ T1,02/01/2027,08/01/2027,02/01/2027,07/01/2027,100,Hoàn thành,Nghiệm thu thép đạt
+T1-DOT1,CV-02,Ván khuôn & đổ bê tông bệ trụ T1,09/01/2027,11/01/2027,09/01/2027,11/01/2027,100,Hoàn thành,Bê tông C30 - 48.5 m3
+T1-DOT2,CV-03,Lắp dựng cốt thép thân trụ T1,13/01/2027,19/01/2027,14/01/2027,,65,Đang thi công,Đang lắp đai ngoài a150
+T1-DOT2,CV-04,Lắp ván khuôn & đổ bê tông thân trụ T1,20/01/2027,23/01/2027,,,0,Chưa thực hiện,Chờ nghiệm thu cốt thép
+CONG-C1-K1,CV-05,Lắp cốt thép bản đáy & vách cống C1-K1,10/01/2027,15/01/2027,12/01/2027,,40,Chậm tiến độ,Vướng điều chỉnh cao độ hố móng
+CONG-C1-K1,CV-06,Đổ bê tông cống hộp C1-K1,16/01/2027,18/01/2027,,,0,Chưa thực hiện,
