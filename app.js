@@ -73,6 +73,7 @@ const state = {
   currentBlockSelection: [], // [{ modelId, objectRuntimeIds }]
   currentRebars: [],         // [{ mark, size, lengthMm, qty, weightKg, location, refs: [{ modelId, runtimeId }] }]
   rebarIndexByKey: null,     // Map<normalizedKey, Array<RebarRaw>>
+  allRebars: [],             // Array<RebarRaw> dùng cho quét theo vị trí 3D khi thép không có Mã khối
   indexingPromise: null,
   highlightedRefs: [],
   xrayActive: false,
@@ -155,6 +156,7 @@ function bindUIEvents() {
     };
     localStorage.setItem(STORAGE_KEYS.CONFIG, JSON.stringify(state.config));
     state.rebarIndexByKey = null;
+    state.allRebars = [];
     el.configPanel.classList.add("hidden");
     if (state.api && !state.isDemo) {
       refreshCurrentSelectionFromViewer();
@@ -167,6 +169,7 @@ function bindUIEvents() {
   });
   el.btnRefreshCache.addEventListener("click", async () => {
     state.rebarIndexByKey = null;
+    state.allRebars = [];
     state.indexingPromise = null;
     if (state.api && !state.isDemo) {
       await ensureRebarIndex(true);
@@ -219,7 +222,7 @@ async function initTrimbleConnection() {
     );
 
     state.api = await Promise.race([connectPromise, timeoutPromise]);
-    setConnectionStatus("connected", "Đã kết nối Trimble Connect (v4)");
+    setConnectionStatus("connected", "Đã kết nối Trimble Connect (v5)");
     el.standaloneBanner.classList.add("hidden");
 
     // Kiểm tra đối tượng đang chọn sẵn lúc mở panel
@@ -422,8 +425,26 @@ async function processViewerSelection(selectionInput, sourceEvent = "selection")
     );
 
     const flatProps = flattenObjectProperties(objProps);
-    const linkKey = findFirstPropValue(flatProps, splitKeys(state.config.linkKeys));
-    const location = findFirstPropValue(flatProps, splitKeys(state.config.locationKeys));
+    const isRebarSelected = isRebarObject(objProps, flatProps);
+    let linkKey = findFirstPropValue(flatProps, splitKeys(state.config.linkKeys));
+    if (!linkKey && !isRebarSelected) {
+      const fallbackKey =
+        findFirstPropValue(flatProps, ["Tiết_diện", "IfcBeamType.Name", "Tên_cấu_kiện"]) ||
+        String(objProps.product?.description || "").trim();
+      if (fallbackKey && !fallbackKey.includes("(?)")) {
+        linkKey = fallbackKey;
+      }
+    }
+
+    let location = findFirstPropValue(flatProps, splitKeys(state.config.locationKeys));
+    if (!location) {
+      const botElev = findFirstPropValue(flatProps, ["Cao_độ_đáy", "BottomElevation"]);
+      const topElev = findFirstPropValue(flatProps, ["Cao_độ_đỉnh", "TopElevation"]);
+      if (botElev || topElev) {
+        location = `Cao độ: ${botElev || "?"} → ${topElev || "?"}`;
+      }
+    }
+
     const objName =
       objProps.product?.name ||
       findFirstPropValue(flatProps, ["Name", "ObjectName", "PartName", "Ten_Khoi", "AssemblyName"]) ||
@@ -442,20 +463,15 @@ async function processViewerSelection(selectionInput, sourceEvent = "selection")
       name: objName,
       ifcClass,
       location: location || "-",
-      extra: [material, volume ? `V = ${volume}` : ""].filter(Boolean).join(" | ") || "-"
+      extra: [material, volume ? `V = ${Number(volume).toFixed(2)} m³` : ""].filter(Boolean).join(" | ") || "-"
     });
 
     el.btnXrayBlock.disabled = false;
-    el.btnHighlightAllRebar.disabled = !linkKey;
+    el.btnHighlightAllRebar.disabled = true;
 
-    if (linkKey) {
-      renderScheduleTable(linkKey, flatProps);
-      await loadAndRenderRebarsForKey(linkKey);
-    } else {
-      renderScheduleTable("", flatProps);
-      state.currentRebars = [];
-      renderRebarTable();
-    }
+    renderScheduleTable(linkKey, flatProps);
+    await loadAndRenderRebarsForBlock(primaryGroup.modelId, primaryRuntimeId, objProps, flatProps, linkKey);
+    el.btnHighlightAllRebar.disabled = state.currentRebars.length === 0;
   } catch (err) {
     console.error("Failed to inspect selected object:", err);
     el.debugProps.textContent = safeJsonStringify({
@@ -475,63 +491,137 @@ async function ensureRebarIndex(forceRebuild = false) {
 
   state.indexingPromise = (async () => {
     const index = new Map();
+    const allRebars = [];
     el.rebarScanStatus.textContent = "Đang lập chỉ mục cốt thép trên các mô hình đang mở...";
 
     try {
       const modelObjectsList = await state.api.viewer.getObjects();
-      let totalObjs = 0;
-      for (const m of modelObjectsList || []) {
-        totalObjs += (m.objects || []).length;
-      }
-
-      let processed = 0;
-      const BATCH_SIZE = 200;
       const linkKeyCandidates = splitKeys(state.config.linkKeys);
       const locationKeyCandidates = splitKeys(state.config.locationKeys);
       const markKeyCandidates = splitKeys(state.config.markKeys);
       const sizeKeyCandidates = splitKeys(state.config.sizeKeys);
 
+      // Lọc trước theo class nếu API đã trả kèm class để tránh quét hàng chục nghìn đối tượng bê tông/bulong
+      const modelJobs = [];
+      let totalToScan = 0;
+
       for (const m of modelObjectsList || []) {
         const modelId = m.modelId;
-        const runtimeIds = (m.objects || []).map((o) => o.id ?? o.runtimeId).filter((id) => id !== undefined);
+        const objs = m.objects || [];
+        const hasClassInfo = objs.some((o) => typeof o.class === "string" && o.class.length > 0);
+        const classFiltered = hasClassInfo
+          ? objs.filter((o) => {
+              const c = String(o.class || "").toLowerCase();
+              return c.includes("reinforcing") || c.includes("rebar") || c.includes("tendon");
+            })
+          : [];
+        const targetObjs = hasClassInfo ? classFiltered : objs;
+        totalToScan += targetObjs.length;
+        modelJobs.push({ modelId, targetObjs });
+      }
 
-        for (let i = 0; i < runtimeIds.length; i += BATCH_SIZE) {
-          const chunk = runtimeIds.slice(i, i + BATCH_SIZE);
-          const propsList = await state.api.viewer.getObjectProperties(modelId, chunk);
+      let processed = 0;
+      const BATCH_SIZE = 500;
 
-          for (const obj of propsList || []) {
+      for (const job of modelJobs) {
+        const { modelId, targetObjs } = job;
+        const missingPosIds = [];
+        const modelRebars = [];
+
+        for (let i = 0; i < targetObjs.length; i += BATCH_SIZE) {
+          const slice = targetObjs.slice(i, i + BATCH_SIZE);
+          const readyObjs = [];
+          const needPropIds = [];
+
+          for (const o of slice) {
+            if (Array.isArray(o.properties) && o.properties.length > 0) {
+              readyObjs.push(o);
+            } else {
+              const id = o.id ?? o.runtimeId;
+              if (id !== undefined) needPropIds.push(id);
+            }
+          }
+
+          let fetchedProps = [];
+          if (needPropIds.length > 0) {
+            fetchedProps = (await state.api.viewer.getObjectProperties(modelId, needPropIds)) || [];
+          }
+
+          for (const obj of [...readyObjs, ...fetchedProps]) {
             const flat = flattenObjectProperties(obj);
             if (!isRebarObject(obj, flat)) continue;
 
-            const linkVal = findFirstPropValue(flat, linkKeyCandidates);
-            if (!linkVal) continue;
+            const runtimeId = obj.id ?? obj.runtimeId;
+            if (runtimeId === undefined) continue;
 
-            const normKey = normalizeKey(linkVal);
-            const mark = findFirstPropValue(flat, markKeyCandidates) || obj.product?.name || `#${obj.id}`;
+            const linkVal = findFirstPropValue(flat, linkKeyCandidates);
+            const normKey = linkVal ? normalizeKey(linkVal) : "";
+            const mark = findFirstPropValue(flat, markKeyCandidates) || obj.product?.name || `#${runtimeId}`;
             const size = findFirstPropValue(flat, sizeKeyCandidates) || "-";
             const lengthRaw = findFirstPropValue(flat, ["Length", "TotalLength", "BarLength", "Chieu_Dai"]);
             const weightRaw = findFirstPropValue(flat, ["Weight", "TotalWeight", "Mass", "Khoi_Luong"]);
-            const location = findFirstPropValue(flat, locationKeyCandidates) || "-";
+            const material = findFirstPropValue(flat, ["Material", "Vat_Lieu", "SteelGrade"]);
+            const locRaw = findFirstPropValue(flat, locationKeyCandidates);
+            const location = locRaw || (material ? `Thép ${material}` : "-");
 
-            if (!index.has(normKey)) index.set(normKey, []);
-            index.get(normKey).push({
+            const record = {
               modelId,
-              runtimeId: obj.id ?? obj.runtimeId,
+              runtimeId,
+              normKey,
               mark: String(mark),
               size: formatDiameter(size),
               lengthMm: parseNumber(lengthRaw),
               weightKg: parseNumber(weightRaw),
-              location: String(location)
-            });
+              location: String(location),
+              position: obj.position || null
+            };
+
+            allRebars.push(record);
+            modelRebars.push(record);
+            if (!record.position) {
+              missingPosIds.push(runtimeId);
+            }
+
+            if (normKey) {
+              if (!index.has(normKey)) index.set(normKey, []);
+              index.get(normKey).push(record);
+            }
           }
 
-          processed += chunk.length;
-          el.rebarScanStatus.textContent = `Đang quét thép: ${processed}/${totalObjs} đối tượng...`;
+          processed += slice.length;
+          el.rebarScanStatus.textContent = `Đang quét thép: ${processed}/${totalToScan} đối tượng...`;
+        }
+
+        // Bổ sung tâm BoundingBox (m) cho các thanh thép chưa có obj.position
+        if (missingPosIds.length > 0 && typeof state.api.viewer.getObjectBoundingBoxes === "function") {
+          const byId = new Map(modelRebars.map((r) => [r.runtimeId, r]));
+          for (let i = 0; i < missingPosIds.length; i += BATCH_SIZE) {
+            const chunkIds = missingPosIds.slice(i, i + BATCH_SIZE);
+            try {
+              const boxes = await state.api.viewer.getObjectBoundingBoxes(modelId, chunkIds);
+              for (const b of boxes || []) {
+                const rec = byId.get(b.id);
+                if (rec && b.boundingBox?.min && b.boundingBox?.max) {
+                  rec.position = {
+                    x: (b.boundingBox.min.x + b.boundingBox.max.x) / 2,
+                    y: (b.boundingBox.min.y + b.boundingBox.max.y) / 2,
+                    z: (b.boundingBox.min.z + b.boundingBox.max.z) / 2
+                  };
+                }
+              }
+            } catch {
+              // Bỏ qua nếu viewer không hỗ trợ bounding box cho một số phần tử
+            }
+          }
         }
       }
 
       state.rebarIndexByKey = index;
-      el.rebarScanStatus.textContent = `Đã lập chỉ mục xong (${index.size} mã khối có thép).`;
+      state.allRebars = allRebars;
+      el.rebarScanStatus.textContent =
+        index.size > 0
+          ? `Đã quét ${allRebars.length} thanh thép (${index.size} mã khối).`
+          : `Đã quét ${allRebars.length} thanh thép (dùng nhận diện không gian 3D).`;
     } catch (err) {
       console.error("Rebar indexing error:", err);
       el.rebarScanStatus.textContent = "Lỗi khi quét danh sách thép từ Viewer.";
@@ -545,11 +635,112 @@ async function ensureRebarIndex(forceRebuild = false) {
   return state.indexingPromise;
 }
 
-async function loadAndRenderRebarsForKey(linkKey) {
+async function loadAndRenderRebarsForBlock(modelId, runtimeId, objProps, flatProps, linkKey) {
   const index = await ensureRebarIndex(false);
-  const rawList = index.get(normalizeKey(linkKey)) || [];
+  const normKey = normalizeKey(linkKey);
+
+  // 1) Khớp trực tiếp theo Mã khối (nếu cả bê tông & thép đều có chung mã)
+  let rawList = normKey ? index.get(normKey) || [] : [];
+  let matchMode = rawList.length > 0 ? "Mã khối" : "";
+
+  // Nếu người dùng tự click trực tiếp vào 1 thanh thép
+  if (rawList.length === 0 && isRebarObject(objProps, flatProps)) {
+    const selfRebar = state.allRebars.find((r) => r.modelId === modelId && r.runtimeId === runtimeId);
+    if (selfRebar) {
+      rawList = [selfRebar];
+      matchMode = "Đang chọn trực tiếp";
+    }
+  }
+
+  // 2) Thử tìm theo cây phân cấp IFC (ElementAssembly / Containment) nếu cùng model
+  if (rawList.length === 0 && typeof state.api?.viewer?.getHierarchyChildren === "function") {
+    try {
+      const children = await state.api.viewer.getHierarchyChildren(modelId, [runtimeId], 4, true);
+      if (Array.isArray(children) && children.length > 0) {
+        const childSet = new Set(children.map((c) => c.id));
+        const byHierarchy = state.allRebars.filter((r) => r.modelId === modelId && childSet.has(r.runtimeId));
+        if (byHierarchy.length > 0) {
+          rawList = byHierarchy;
+          matchMode = "Cây IFC";
+        }
+      }
+    } catch {
+      // Một số model không có cây ElementAssembly
+    }
+  }
+
+  // 3) Khớp theo vùng không gian 3D của khối bê tông (hỗ trợ xuất thép & khối tách rời / chưa gắn mã)
+  if (rawList.length === 0 && state.allRebars.length > 0) {
+    const obb = parseOrientedBoundingBox(objProps);
+    if (obb) {
+      rawList = state.allRebars.filter((r) => r.position && isPointInsideObb(r.position, obb, 120));
+      if (rawList.length > 0) matchMode = "Vùng 3D (OBB)";
+    } else if (typeof state.api?.viewer?.getObjectBoundingBoxes === "function") {
+      try {
+        const boxes = await state.api.viewer.getObjectBoundingBoxes(modelId, [runtimeId]);
+        const box = boxes?.[0]?.boundingBox;
+        if (box?.min && box?.max) {
+          rawList = state.allRebars.filter((r) => r.position && isPointInsideBox3(r.position, box, 0.12));
+          if (rawList.length > 0) matchMode = "Vùng 3D (Box)";
+        }
+      } catch {
+        // Bỏ qua nếu không lấy được bounding box
+      }
+    }
+  }
+
   state.currentRebars = groupRebars(rawList);
   renderRebarTable();
+  if (matchMode && state.currentRebars.length > 0) {
+    el.rebarScanStatus.textContent = `Khớp ${rawList.length} thanh theo: ${matchMode}.`;
+  }
+}
+
+function parseOrientedBoundingBox(objProps) {
+  const sets = objProps?.properties || [];
+  const obbSet = sets.find((s) => normalizeKey(s?.name) === "orientedboundingbox");
+  if (!obbSet || !Array.isArray(obbSet.properties)) return null;
+
+  const vals = {};
+  for (const p of obbSet.properties) {
+    if (p?.name) vals[p.name.toUpperCase()] = Number(p.value);
+  }
+  const req = ["OX", "OY", "OZ", "XX", "XY", "XZ", "YX", "YY", "YZ", "ZX", "ZY", "ZZ"];
+  if (req.some((k) => !Number.isFinite(vals[k]))) return null;
+
+  return {
+    o: [vals.OX, vals.OY, vals.OZ],
+    x: [vals.XX, vals.XY, vals.XZ],
+    y: [vals.YX, vals.YY, vals.YZ],
+    z: [vals.ZX, vals.ZY, vals.ZZ]
+  };
+}
+
+function isPointInsideObb(posMeters, obb, tolMm = 120) {
+  const dx = posMeters.x * 1000 - obb.o[0];
+  const dy = posMeters.y * 1000 - obb.o[1];
+  const dz = posMeters.z * 1000 - obb.o[2];
+
+  const checkAxis = (axis) => {
+    const lenSq = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+    if (lenSq <= 1e-6) return false;
+    const len = Math.sqrt(lenSq);
+    const proj = Math.abs((dx * axis[0] + dy * axis[1] + dz * axis[2]) / lenSq);
+    return proj <= 1 + tolMm / len;
+  };
+
+  return checkAxis(obb.x) && checkAxis(obb.y) && checkAxis(obb.z);
+}
+
+function isPointInsideBox3(posMeters, box, tolMeters = 0.12) {
+  return (
+    posMeters.x >= box.min.x - tolMeters &&
+    posMeters.x <= box.max.x + tolMeters &&
+    posMeters.y >= box.min.y - tolMeters &&
+    posMeters.y <= box.max.y + tolMeters &&
+    posMeters.z >= box.min.z - tolMeters &&
+    posMeters.z <= box.max.z + tolMeters
+  );
 }
 
 function groupRebars(rawList) {
@@ -795,7 +986,8 @@ function renderRebarTable() {
 
   const totalQty = filtered.reduce((acc, r) => acc + (r.qty || 0), 0);
   const totalKg = filtered.reduce((acc, r) => acc + (r.weightKg || 0), 0);
-  el.rebarSummary.textContent = `${totalQty} thanh | ${totalKg.toFixed(1)} kg`;
+  el.rebarSummary.textContent =
+    totalKg > 0 ? `${totalQty} thanh | ${totalKg.toFixed(1)} kg` : `${totalQty} thanh`;
   el.rebarBody.innerHTML = "";
 
   if (filtered.length === 0) {
