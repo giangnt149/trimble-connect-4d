@@ -77,6 +77,7 @@ const state = {
   indexingPromise: null,
   highlightedRefs: [],
   xrayActive: false,
+  ignoreSelectionUntil: 0,
   debugEvents: []
 };
 
@@ -208,8 +209,10 @@ async function initTrimbleConnection() {
         if (state.debugEvents.length > 5) state.debugEvents.length = 5;
 
         if (event === "viewer.onSelectionChanged") {
+          if (args?.origin?.isSelf || Date.now() < state.ignoreSelectionUntil) return;
           handleViewerSelectionEvent(args, event);
         } else if (event === "viewer.onPicked") {
+          if (Date.now() < state.ignoreSelectionUntil) return;
           handleViewerPickedEvent(args);
         }
       },
@@ -222,7 +225,7 @@ async function initTrimbleConnection() {
     );
 
     state.api = await Promise.race([connectPromise, timeoutPromise]);
-    setConnectionStatus("connected", "Đã kết nối Trimble Connect (v5)");
+    setConnectionStatus("connected", "Đã kết nối Trimble Connect (v6)");
     el.standaloneBanner.classList.add("hidden");
 
     // Kiểm tra đối tượng đang chọn sẵn lúc mở panel
@@ -379,7 +382,6 @@ async function processViewerSelection(selectionInput, sourceEvent = "selection")
     return;
   }
 
-  state.currentBlockSelection = validGroups;
   const primaryGroup = validGroups[0];
   const primaryRuntimeId = primaryGroup.objectRuntimeIds[0];
 
@@ -426,6 +428,26 @@ async function processViewerSelection(selectionInput, sourceEvent = "selection")
 
     const flatProps = flattenObjectProperties(objProps);
     const isRebarSelected = isRebarObject(objProps, flatProps);
+
+    // Nếu đang xem 1 khối bê tông và người dùng click vào 1 thanh thép nằm trong bảng hiện tại -> giữ nguyên khối & toàn bộ danh sách thép
+    if (isRebarSelected && state.currentRebars.length > 0 && state.currentBlockSelection.length > 0) {
+      const matchedRowIdx = state.currentRebars.findIndex((r) =>
+        (r.refs || []).some((ref) => ref.modelId === primaryGroup.modelId && ref.runtimeId === primaryRuntimeId)
+      );
+      if (matchedRowIdx >= 0) {
+        const rows = document.querySelectorAll("#rebarBody tr");
+        rows.forEach((n) => n.classList.remove("active-row"));
+        if (rows[matchedRowIdx]) {
+          rows[matchedRowIdx].classList.add("active-row");
+          rows[matchedRowIdx].scrollIntoView({ block: "nearest", behavior: "smooth" });
+        }
+        const matchedRow = state.currentRebars[matchedRowIdx];
+        el.rebarScanStatus.textContent = `Đang chọn ${matchedRow.mark} (${matchedRow.size}) — giữ nguyên toàn bộ thép trong khối.`;
+        return;
+      }
+    }
+
+    state.currentBlockSelection = validGroups;
     let linkKey = findFirstPropValue(flatProps, splitKeys(state.config.linkKeys));
     if (!linkKey && !isRebarSelected) {
       const fallbackKey =
@@ -1067,7 +1089,8 @@ async function focusRebarIn3D(refs, colorHex = "#ef4444") {
       el.btnXrayBlock.textContent = "Hiện đặc bê tông";
     }
 
-    // Tô màu và chọn thanh thép
+    // Tô màu và chọn thanh thép (chặn vòng lặp onSelectionChanged để không làm mất danh sách thép của khối)
+    state.ignoreSelectionUntil = Date.now() + 1500;
     await state.api.viewer.setObjectState(
       { modelObjectIds: grouped },
       { color: colorHex, opacity: 1.0, visible: true }
@@ -1088,6 +1111,7 @@ async function reset3DView() {
   }
   if (!state.api) return;
   try {
+    state.ignoreSelectionUntil = Date.now() + 1500;
     await state.api.viewer.setObjectState(undefined, { color: "reset", opacity: 1.0, visible: true });
     await state.api.viewer.setSelection({ modelObjectIds: [] }, "set");
     state.highlightedRefs = [];
