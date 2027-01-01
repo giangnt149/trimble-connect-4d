@@ -219,7 +219,7 @@ async function initTrimbleConnection() {
     );
 
     state.api = await Promise.race([connectPromise, timeoutPromise]);
-    setConnectionStatus("connected", "Đã kết nối Trimble Connect (v3)");
+    setConnectionStatus("connected", "Đã kết nối Trimble Connect (v4)");
     el.standaloneBanner.classList.add("hidden");
 
     // Kiểm tra đối tượng đang chọn sẵn lúc mở panel
@@ -322,18 +322,14 @@ async function refreshCurrentSelectionFromViewer() {
 
   clearSelectionView();
   el.selectedEmpty.textContent = "Hãy click chọn 1 khối bê tông (Tekla hoặc Civil 3D) trên mô hình 3D.";
-  el.debugProps.textContent = JSON.stringify(
-    {
-      note: "Chưa nhận được đối tượng đang chọn từ Trimble Connect.",
-      rawSelection,
-      selectionErr,
-      rawSelectedObjectsCount: Array.isArray(rawSelectedObjects) ? rawSelectedObjects.length : rawSelectedObjects,
-      getObjectsErr,
-      recentEvents: state.debugEvents
-    },
-    null,
-    2
-  );
+  el.debugProps.textContent = safeJsonStringify({
+    note: "Chưa nhận được đối tượng đang chọn từ Trimble Connect.",
+    rawSelection,
+    selectionErr,
+    rawSelectedObjectsCount: Array.isArray(rawSelectedObjects) ? rawSelectedObjects.length : rawSelectedObjects,
+    getObjectsErr,
+    recentEvents: state.debugEvents
+  });
 }
 
 async function handleViewerSelectionEvent(args, eventName = "viewer.onSelectionChanged") {
@@ -419,12 +415,10 @@ async function processViewerSelection(selectionInput, sourceEvent = "selection")
   }
 
   try {
-    el.debugProps.textContent = JSON.stringify(
+    el.debugProps.textContent = safeJsonStringify(
       propError
         ? { _source: sourceEvent, _warning: propError, selection: validGroups, objProps }
-        : { _source: sourceEvent, selection: validGroups, objProps },
-      null,
-      2
+        : { _source: sourceEvent, selection: validGroups, objProps }
     );
 
     const flatProps = flattenObjectProperties(objProps);
@@ -464,11 +458,11 @@ async function processViewerSelection(selectionInput, sourceEvent = "selection")
     }
   } catch (err) {
     console.error("Failed to inspect selected object:", err);
-    el.debugProps.textContent = JSON.stringify(
-      { _source: sourceEvent, selection: validGroups, renderError: String(err?.message || err) },
-      null,
-      2
-    );
+    el.debugProps.textContent = safeJsonStringify({
+      _source: sourceEvent,
+      selection: validGroups,
+      renderError: String(err?.message || err)
+    });
   }
 }
 
@@ -1087,6 +1081,14 @@ function parseCsvText(csvText) {
     });
     return obj;
   });
+}
+
+function safeJsonStringify(obj) {
+  return JSON.stringify(
+    obj,
+    (_, val) => (typeof val === "bigint" ? val.toString() : val),
+    2
+  );
 }
 
 function escapeHtml(str) {
