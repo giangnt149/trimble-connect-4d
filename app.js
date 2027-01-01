@@ -75,7 +75,8 @@ const state = {
   rebarIndexByKey: null,     // Map<normalizedKey, Array<RebarRaw>>
   indexingPromise: null,
   highlightedRefs: [],
-  xrayActive: false
+  xrayActive: false,
+  debugEvents: []
 };
 
 // DOM Elements
@@ -196,6 +197,13 @@ async function initTrimbleConnection() {
     const connectPromise = TrimbleConnectWorkspace.connect(
       window.parent,
       (event, args) => {
+        state.debugEvents.unshift({
+          t: new Date().toLocaleTimeString(),
+          event,
+          args
+        });
+        if (state.debugEvents.length > 5) state.debugEvents.length = 5;
+
         if (event === "viewer.onSelectionChanged") {
           handleViewerSelectionEvent(args, event);
         } else if (event === "viewer.onPicked") {
@@ -211,7 +219,7 @@ async function initTrimbleConnection() {
     );
 
     state.api = await Promise.race([connectPromise, timeoutPromise]);
-    setConnectionStatus("connected", "Đã kết nối Trimble Connect");
+    setConnectionStatus("connected", "Đã kết nối Trimble Connect (v3)");
     el.standaloneBanner.classList.add("hidden");
 
     // Kiểm tra đối tượng đang chọn sẵn lúc mở panel
@@ -272,13 +280,60 @@ function normalizeSelectionGroups(raw) {
 
 async function refreshCurrentSelectionFromViewer() {
   if (!state.api) return;
+  el.selectedEmpty.textContent = "Đang đọc lựa chọn từ Trimble Connect...";
+
+  let rawSelection = null;
+  let selectionErr = null;
   try {
-    const selection = await state.api.viewer.getSelection();
-    await processViewerSelection(selection, "getSelection()");
+    rawSelection = await state.api.viewer.getSelection();
   } catch (err) {
+    selectionErr = String(err?.message || err);
     console.error("getSelection failed:", err);
-    el.debugProps.textContent = JSON.stringify({ error: "getSelection failed", message: String(err) }, null, 2);
   }
+
+  const groups = normalizeSelectionGroups(rawSelection);
+  if (groups.length > 0) {
+    await processViewerSelection(groups, "getSelection()");
+    return;
+  }
+
+  // Fallback: dùng getObjects({ selected: true }) trực tiếp từ ViewerAPI
+  let rawSelectedObjects = null;
+  let getObjectsErr = null;
+  try {
+    rawSelectedObjects = await state.api.viewer.getObjects({ selected: true });
+    const groupsFromObjects = (rawSelectedObjects || [])
+      .filter((m) => m && m.modelId && Array.isArray(m.objects) && m.objects.length > 0)
+      .map((m) => ({
+        modelId: m.modelId,
+        objectRuntimeIds: m.objects.map((o) => o.id ?? o.runtimeId).filter((id) => id !== undefined),
+        prefetchedObjects: m.objects
+      }))
+      .filter((g) => g.objectRuntimeIds.length > 0);
+
+    if (groupsFromObjects.length > 0) {
+      await processViewerSelection(groupsFromObjects, "getObjects({ selected: true })");
+      return;
+    }
+  } catch (err2) {
+    getObjectsErr = String(err2?.message || err2);
+    console.error("getObjects({ selected: true }) failed:", err2);
+  }
+
+  clearSelectionView();
+  el.selectedEmpty.textContent = "Hãy click chọn 1 khối bê tông (Tekla hoặc Civil 3D) trên mô hình 3D.";
+  el.debugProps.textContent = JSON.stringify(
+    {
+      note: "Chưa nhận được đối tượng đang chọn từ Trimble Connect.",
+      rawSelection,
+      selectionErr,
+      rawSelectedObjectsCount: Array.isArray(rawSelectedObjects) ? rawSelectedObjects.length : rawSelectedObjects,
+      getObjectsErr,
+      recentEvents: state.debugEvents
+    },
+    null,
+    2
+  );
 }
 
 async function handleViewerSelectionEvent(args, eventName = "viewer.onSelectionChanged") {
@@ -288,26 +343,8 @@ async function handleViewerSelectionEvent(args, eventName = "viewer.onSelectionC
     return;
   }
 
-  // Một số phiên bản Trimble Connect chỉ báo sự kiện rỗng hoặc object lồng nhau; hỏi lại trực tiếp getSelection()
-  try {
-    const fallbackSel = state.api ? await state.api.viewer.getSelection() : [];
-    const fallbackGroups = normalizeSelectionGroups(fallbackSel);
-    if (fallbackGroups.length > 0) {
-      await processViewerSelection(fallbackGroups, `${eventName} -> getSelection()`);
-      return;
-    }
-  } catch (err) {
-    console.warn("Fallback getSelection failed:", err);
-  }
-
-  clearSelectionView();
-  if (args !== undefined) {
-    el.debugProps.textContent = JSON.stringify(
-      { event: eventName, rawArgs: args, note: "Sự kiện selection không chứa objectRuntimeIds." },
-      null,
-      2
-    );
-  }
+  // Một số phiên bản Trimble Connect chỉ báo sự kiện rỗng hoặc object lồng nhau; hỏi lại trực tiếp
+  await refreshCurrentSelectionFromViewer();
 }
 
 async function handleViewerPickedEvent(args) {
@@ -336,6 +373,7 @@ async function handleViewerPickedEvent(args) {
 }
 
 async function processViewerSelection(selectionInput, sourceEvent = "selection") {
+  const rawList = Array.isArray(selectionInput) ? selectionInput : [];
   const validGroups = normalizeSelectionGroups(selectionInput);
   if (validGroups.length === 0) {
     clearSelectionView();
@@ -346,15 +384,17 @@ async function processViewerSelection(selectionInput, sourceEvent = "selection")
   const primaryGroup = validGroups[0];
   const primaryRuntimeId = primaryGroup.objectRuntimeIds[0];
 
-  let objProps = null;
+  let objProps = rawList[0]?.prefetchedObjects?.[0] || null;
   let propError = null;
 
-  try {
-    const propsArr = await state.api.viewer.getObjectProperties(primaryGroup.modelId, [primaryRuntimeId]);
-    objProps = propsArr?.[0] || null;
-  } catch (err) {
-    propError = String(err?.message || err);
-    console.warn("getObjectProperties failed, trying getObjects fallback:", err);
+  if (!objProps) {
+    try {
+      const propsArr = await state.api.viewer.getObjectProperties(primaryGroup.modelId, [primaryRuntimeId]);
+      objProps = propsArr?.[0] || null;
+    } catch (err) {
+      propError = String(err?.message || err);
+      console.warn("getObjectProperties failed, trying getObjects fallback:", err);
+    }
   }
 
   if (!objProps) {
